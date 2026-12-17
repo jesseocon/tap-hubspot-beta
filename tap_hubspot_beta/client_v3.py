@@ -4,6 +4,7 @@ from typing import Any, Dict, Iterable, Optional, List
 import copy
 import json
 import math
+import time
 
 import requests
 from hotglue_singer_sdk.helpers.jsonpath import extract_jsonpath
@@ -731,6 +732,116 @@ class hubspotV3SearchStream(hubspotStream):
         self.logger.info("%s: key scan listed %s live ids", self.name, f"{len(ids):,}")
         self.stream_state[self.KEY_SCAN_BOOKMARK] = started.isoformat()
 
+    # --- history backfills -------------------------------------------------------------------
+    #
+    # A history stream (deals_history_properties, contacts_history_properties) is a child: it
+    # reads the history of the records its parent reads, so a stream read since its bookmark
+    # gets the history of the changed records only. With history_backfill on, once a history
+    # stream's chosen properties have not been read for every record (it was just turned on,
+    # or its properties changed), the parent also pages every live id (the list API, one
+    # property, 100 a page, as key scans do) and hands them to the history stream, 50 per batch
+    # read, without reading the records themselves. Ids the run already read are skipped.
+    #
+    # The parent's state keeps where it got to (history_backfill.<child>: properties, the list
+    # cursor `after`, ids done), saved every HISTORY_BACKFILL_STATE_PAGES pages after their
+    # history is written, so a run cut short resumes there. A backfill whose properties no
+    # longer match starts again. Progress is logged as HISTORY_BACKFILL {json} about every
+    # HISTORY_BACKFILL_LOG_SECONDS.
+
+    HISTORY_BACKFILL_KEY = "history_backfill"
+    HISTORY_BACKFILL_MARKER = "HISTORY_BACKFILL"
+    HISTORY_BACKFILL_STATE_PAGES = 10
+    HISTORY_BACKFILL_LOG_SECONDS = 30
+
+    def history_backfills_on(self) -> bool:
+        return self.config.get("history_backfill") in (True, "true") and self.list_api_supported(None)
+
+    def _history_children(self) -> List["hubspotHistoryV3Stream"]:
+        return [c for c in self.child_streams if isinstance(c, hubspotHistoryV3Stream) and c.selected]
+
+    def _history_backfill_mark(self, child) -> dict:
+        marks = self.stream_state.get(self.HISTORY_BACKFILL_KEY)
+        return dict((marks or {}).get(child.name) or {}) if isinstance(marks, dict) else {}
+
+    def _set_history_backfill_mark(self, child, mark: dict) -> None:
+        marks = self.stream_state.get(self.HISTORY_BACKFILL_KEY)
+        marks = dict(marks) if isinstance(marks, dict) else {}
+        marks[child.name] = mark
+        self.stream_state[self.HISTORY_BACKFILL_KEY] = marks
+
+    def history_backfill_due(self, child) -> bool:
+        mark = self._history_backfill_mark(child)
+        return not (mark.get("completed_at") and mark.get("properties") == sorted(child.selected_properties))
+
+    def _history_backfill_log(self, child, **fields) -> None:
+        line = {"stream": child.name, "parent": self.name, **fields}
+        self.logger.info("%s %s", self.HISTORY_BACKFILL_MARKER, json.dumps(line, sort_keys=True, default=str))
+
+    def _history_backfill(self, child, children: "ChildPipeline", skip: set) -> None:
+        """Page every live id and hand them to `child` (see above)."""
+        from tap_hubspot_beta import stats as sync_stats
+
+        properties = sorted(child.selected_properties)
+        mark = self._history_backfill_mark(child)
+        resumed = mark.get("properties") == properties and not mark.get("completed_at") and bool(mark.get("after"))
+        after = mark.get("after") if resumed else None
+        done = int(mark.get("done") or 0) if resumed else 0
+        try:
+            total = self.get_time_bucket_size(None, None, None)
+        except Exception:
+            total = None
+        started = time.time()
+        self._history_backfill_log(child, event="start", properties=properties, total=total, done=done,
+                                   resumed_after=after)
+        decorated_request = self.request_decorator(self._request)
+        params = {"limit": self.LIST_PAGE_SIZE, "archived": "false", "properties": "hs_object_id"}
+        batch: List[dict] = []
+        pages = 0
+        logged = time.time()
+        while True:
+            page_params = dict(params)
+            if after:
+                page_params["after"] = after
+            body = decorated_request(self._list_request(page_params), None).json()
+            for result in body.get("results", []):
+                rid = str(result.get("id") or "")
+                if not rid or rid in skip:
+                    continue
+                skip.add(rid)
+                batch.append({"id": rid})
+                if len(batch) >= self.child_batch_size(child):
+                    children.submit(child, batch)
+                    done += len(batch)
+                    batch = []
+            next_after = ((body.get("paging") or {}).get("next") or {}).get("after")
+            pages += 1
+            finished = not next_after or next_after == after
+            if finished:
+                break
+            after = next_after
+            if pages % self.HISTORY_BACKFILL_STATE_PAGES == 0:
+                # The batches handed over so far are written before the cursor that covers them.
+                if batch:
+                    children.submit(child, batch)
+                    done += len(batch)
+                    batch = []
+                children.drain()
+                self._set_history_backfill_mark(child, {"properties": properties, "after": after, "done": done})
+                self._write_state_message()
+            if time.time() - logged >= self.HISTORY_BACKFILL_LOG_SECONDS:
+                logged = time.time()
+                self._history_backfill_log(child, event="progress", done=done, total=total,
+                                           seconds=round(time.time() - started))
+        if batch:
+            children.submit(child, batch)
+            done += len(batch)
+        children.drain()
+        now = datetime.now(timezone.utc).isoformat()
+        self._set_history_backfill_mark(child, {"properties": properties, "completed_at": now, "done": done})
+        sync_stats.get().records(f"{child.name}_backfill", done)
+        self._history_backfill_log(child, event="done", done=done, total=total, seconds=round(time.time() - started))
+        self._write_state_message()
+
     def request_records(self, context: Optional[dict]) -> Iterable[dict]:
         if self.use_list_api(context):
             yield from self._request_records_list(context)
@@ -773,6 +884,9 @@ class hubspotV3SearchStream(hubspotStream):
         key_scan = selected and not context and self._has_bookmark(None) and self.key_scan_due(started)
         listed_all = selected and not context and not self._has_bookmark(None) and self.key_scans_on()
         not_due = selected and not context and not key_scan and not listed_all and self.key_scans_on()
+        # History backfills (above): decided before the sync, as key scans are.
+        history = self._history_children() if not context and self.history_backfills_on() else []
+        history_ids: set = set()
         # Child batches are read on the worker pool and written in order (ChildPipeline).
         children = ChildPipeline(self, fallback=self._sync_child)
 
@@ -805,6 +919,8 @@ class hubspotV3SearchStream(hubspotStream):
                 if record["id"] in record_id_set:
                     continue
                 record_id_set.add(record["id"])
+                if history:
+                    history_ids.add(str(record["id"]))
 
                 child_context = copy.copy(
                     self.get_child_context(record=record, context=child_context)
@@ -865,6 +981,14 @@ class hubspotV3SearchStream(hubspotStream):
             # Finalize total stream only if we have the full full context.
             # Otherwise will be finalized by tap at end of sync.
             finalize_state_progress_markers(self.stream_state)
+        for child in history:
+            if self.history_backfill_due(child):
+                # A sync with no bookmark read only the records in its window (from start_date):
+                # the listing finds the rest, and skips the ids already read.
+                self._history_backfill(child, children, history_ids)
+        for child in self.child_streams:
+            if isinstance(child, hubspotHistoryV3Stream) and not context:
+                child.log_capped()
         if key_scan:
             self._key_scan(started)
         elif not_due:
@@ -1100,14 +1224,31 @@ class hubspotHistoryV3Stream(hubspotV3Stream):
 
     properties_param = "propertiesWithHistory"
     merge_pk = "id"
+    # HubSpot returns the latest 20 versions of a property, the batch read and a single read
+    # alike (FourthRev deal 61763485871, 2026-12-17: dealstage flipped twice a day by an
+    # automation, 20 versions back to Dec 3 of a deal created in 2024). A property with that
+    # many may be missing older ones: counted per property, logged as HISTORY_CAPPED {json}.
+    HISTORY_VERSION_CAP = 20
+    HISTORY_CAPPED_MARKER = "HISTORY_CAPPED"
 
     def post_process(self, row: dict, context) -> dict:
         row = super().post_process(row, context)
         props = row.get("propertiesWithHistory") or dict()
         row["propertiesWithHistory"] = {k:v for (k,v) in props.items() if v}
+        capped = self.__dict__.setdefault("_capped", {})
+        for name, versions in row["propertiesWithHistory"].items():
+            if isinstance(versions, list) and len(versions) >= self.HISTORY_VERSION_CAP:
+                capped[name] = capped.get(name, 0) + 1
         row["property_history"] = self.property_history(row["propertiesWithHistory"])
         row = {k:v for k,v in row.items() if k in ["id", "propertiesWithHistory", "property_history", "createdAt", "updatedAt", "archived", "archivedAt"]}
         return row
+
+    def log_capped(self) -> None:
+        """One HISTORY_CAPPED line per property that reached the cap in this run."""
+        for name, count in sorted((self.__dict__.get("_capped") or {}).items()):
+            line = {"stream": self.name, "property": name, "records": count, "cap": self.HISTORY_VERSION_CAP}
+            self.logger.warning("%s %s", self.HISTORY_CAPPED_MARKER, json.dumps(line, sort_keys=True))
+        self.__dict__["_capped"] = {}
 
     @staticmethod
     def property_history(history: dict) -> List[dict]:
