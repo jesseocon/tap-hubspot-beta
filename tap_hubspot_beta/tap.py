@@ -439,6 +439,17 @@ class Taphubspot(Tap):
             description="true: list every live id this run (key_scan_interval_hours aside).",
         ),
         th.Property(
+            "history_backfill",
+            th.BooleanType,
+            default=False,
+            description=(
+                "History streams (deals_history_properties, contacts_history_properties) read the "
+                "history of every live record once their selected properties were never read for all "
+                "of them (just selected, or the properties changed): the parent pages ids only and "
+                "hands them over, 50 per batch read. Resumes from state; logs HISTORY_BACKFILL lines."
+            ),
+        ),
+        th.Property(
             "include_archived_properties",
             th.BooleanType,
             default=False,

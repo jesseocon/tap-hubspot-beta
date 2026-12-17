@@ -84,6 +84,8 @@ class FakeHubSpot:
         self.on_request = None
         self.v4_inputs: List[List[dict]] = []
         self.history_inputs: List[List[dict]] = []
+        # Versions of each property a history read returns (HubSpot: up to 20).
+        self.history_versions = 1
 
     def custom_route(self, path: str, parts: List[str], query: Optional[dict] = None):
         """Custom object schemas and properties (None: not one of those paths)."""
@@ -284,7 +286,7 @@ class FakeHubSpot:
         for r in self.records[obj]:
             if r["id"] not in wanted:
                 continue
-            history = {name: [{"value": r["properties"][name], "timestamp": r["updatedAt"], "sourceType": "API"}]
+            history = {name: [{"value": r["properties"][name], "timestamp": r["updatedAt"], "sourceType": "API"}] * self.history_versions
                        for name in body["propertiesWithHistory"] if name in r["properties"]}
             out.append({**{k: r[k] for k in ("id", "createdAt", "updatedAt", "archived")}, "propertiesWithHistory": history})
         out.reverse()
@@ -342,15 +344,20 @@ def base_config(tmp: Path, **extra: Any) -> List[str]:
     return [str(path)]
 
 
-def select(catalog: dict, streams: List[str]) -> dict:
+def select(catalog: dict, streams: List[str], fields: Optional[Dict[str, List[str]]] = None) -> dict:
+    """Select the streams, every field; a stream in `fields` only those properties."""
     for entry in catalog["streams"]:
         on = entry["tap_stream_id"] in streams
+        only = (fields or {}).get(entry["tap_stream_id"])
         for meta in entry.get("metadata", []):
-            meta.setdefault("metadata", {})["selected"] = on
+            crumb = meta.get("breadcrumb") or []
+            chosen = on and (only is None or not crumb or crumb[-1] in only)
+            meta.setdefault("metadata", {})["selected"] = chosen
     return catalog
 
 
-def run_tap(fake: FakeHubSpot, tmp: Path, streams=STREAMS, state: Optional[dict] = None, **config: Any):
+def run_tap(fake: FakeHubSpot, tmp: Path, streams=STREAMS, state: Optional[dict] = None,
+            fields: Optional[Dict[str, List[str]]] = None, **config: Any):
     """Discover, select the streams with every field, sync. Returns the Singer messages."""
     from tap_hubspot_beta.tap import Taphubspot
 
@@ -370,7 +377,7 @@ def run_tap(fake: FakeHubSpot, tmp: Path, streams=STREAMS, state: Optional[dict]
         fresh()
         with redirect_stdout(out):
             catalog = Taphubspot(config=base_config(tmp, **config)).catalog_dict
-        catalog = select(json.loads(json.dumps(catalog)), streams)
+        catalog = select(json.loads(json.dumps(catalog)), streams, fields)
         fake.calls.clear()
         out = io.StringIO()
         fresh()
