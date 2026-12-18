@@ -479,6 +479,16 @@ class Taphubspot(Tap):
                 "work for wide objects."
             ),
         ),
+        th.Property(
+            "discover_offline",
+            th.BooleanType,
+            default=False,
+            description=(
+                "--discover without calling HubSpot (no sign-in needed): every built-in stream, a "
+                "property-backed one with only its own columns (its properties are the account's; "
+                "metadata properties_object names the object to list them from). No custom objects."
+            ),
+        ),
     ).to_dict()
 
     def sync_all(self) -> None:
@@ -505,8 +515,8 @@ class Taphubspot(Tap):
         custom_objects_streams = set()
         custom_object_types = []
 
-        # flag only used for testing purposes
-        if self.config.get("discover_custom_objects", True):
+        # flag only used for testing purposes; an offline catalog has no account to list them from
+        if self.config.get("discover_custom_objects", True) and not self.config.get("discover_offline"):
             try:
                 discover_stream = DiscoverCustomObjectsStream(tap=self)
                 for record in discover_stream.get_records(context={}):
@@ -537,6 +547,12 @@ class Taphubspot(Tap):
         return streams
     
     def set_associations_metadata(self, stream_dict: dict, stream_class: Stream) -> dict:
+        # A stream whose columns are an object's HubSpot properties (hubspotStream.schema, built from
+        # its properties_url): properties_object names the object (GET crm/v3/properties/<it>), so a
+        # catalog reader can list the columns a connection may choose. Fixed-schema streams have none.
+        properties_object = stream_class.properties_object
+        if properties_object:
+            stream_dict["metadata"][-1]["metadata"]["properties_object"] = properties_object
         # add associations metadata to metadata
         if hasattr(stream_class, "object_id"):
             stream_dict["metadata"][-1]["metadata"]["object_id"] = stream_class.object_id
@@ -581,7 +597,8 @@ class Taphubspot(Tap):
         for stream in catalog["streams"]:
             stream_class = streams[stream["tap_stream_id"]]
             stream["stream_meta"] = {}
-            if hasattr(stream_class, "load_fields_metadata") and stream["stream"] in ["deals", "lineitems", "contacts", "companies", "contacts_v3"]:
+            if (hasattr(stream_class, "load_fields_metadata") and stream["stream"] in ["deals", "lineitems", "contacts", "companies", "contacts_v3"]
+                    and not self.config.get("discover_offline")):
                 stream_class.load_fields_metadata()
                 for field in stream["schema"]["properties"]:
                     stream["schema"]["properties"][field]["field_meta"] = stream_class.fields_metadata.get(field, {})

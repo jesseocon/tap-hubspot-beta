@@ -721,9 +721,21 @@ class hubspotStream(RESTStream):
             raise e
         return response
 
+    @property
+    def properties_object(self) -> Optional[str]:
+        """The HubSpot object whose properties are this stream's columns (the name in
+        crm/v3/properties/<object>), or None: a stream with a fixed schema of its own."""
+        if type(self).schema is not hubspotStream.__dict__["schema"]:
+            return None
+        match = self._ARCHIVED_OBJECT.match(self.properties_url or "")
+        return (match.group(1) or match.group(2)) if match else None
+
     @cached_property
     def schema(self):
         properties = deepcopy(self.base_properties)
+        if self.config.get("discover_offline"):
+            # No sign-in: the stream's own columns; its properties are listed per account.
+            return th.PropertiesList(*properties).to_dict()
         headers = self.http_headers
         headers.update(self.authenticator.auth_headers or {})
         url = self.url_base + self.properties_url
